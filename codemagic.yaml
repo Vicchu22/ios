@@ -9,7 +9,7 @@ workflows:
           set -e
           brew install xcodegen
           xcodegen generate --spec project.yml
-      - name: Build Unsigned iOS App & Package IPA
+      - name: Build & Ad-Hoc Sign Primuse IPA
         script: |
           set -e
           xcodebuild \
@@ -24,14 +24,43 @@ workflows:
             SWIFT_OPTIMIZATION_LEVEL=-Onone \
             SWIFT_COMPILATION_MODE=singlefile \
             DEBUG_INFORMATION_FORMAT=dwarf \
+            ENABLE_DEBUG_DYLIB=NO \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             AD_HOC_CODE_SIGNING_ALLOWED=YES \
             build
-          mkdir -p Payload
+
           APP_PATH="build/Build/Products/Debug-iphoneos/Primuse.app"
-          ls -la "$APP_PATH"
+          rm -rf "$APP_PATH/Watch" "$APP_PATH/PlugIns"
+
+          XCENT=$(find build/Build/Intermediates.noindex -name "Primuse.app.xcent" | head -n 1 || true)
+          if [ -n "$XCENT" ] && grep -q "icloud-services" "$XCENT"; then
+            cp "$XCENT" /tmp/primuse.entitlements
+          else
+            cat << 'EOF' > /tmp/primuse.entitlements
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>com.apple.developer.icloud-services</key>
+            <array>
+              <string>CloudKit</string>
+              <string>CloudKit-Anonymous</string>
+            </array>
+            <key>com.apple.developer.icloud-container-identifiers</key>
+            <array>
+              <string>iCloud.com.chenqi.primuse</string>
+            </array>
+          </dict>
+          </plist>
+          EOF
+          fi
+
+          codesign --force --deep --sign - --entitlements /tmp/primuse.entitlements "$APP_PATH"
+          codesign -d --entitlements :- "$APP_PATH"
+
+          mkdir -p Payload
           cp -R "$APP_PATH" Payload/
           zip -r -1 Primuse-unsigned.ipa Payload
           ls -lh Primuse-unsigned.ipa
