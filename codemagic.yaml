@@ -1,0 +1,30 @@
+workflows:
+  build-unsigned-ipa:
+    name: Build Unsigned Primuse IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    scripts:
+      - name: Install XcodeGen & Generate Project
+        script: |
+          brew install xcodegen
+          xcodegen generate --spec project.yml
+      - name: Build Unsigned iOS App & Package IPA
+        script: |
+          xcodebuild \
+            -project Primuse.xcodeproj \
+            -scheme Primuse \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+          mkdir -p Payload
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          cp -R "$APP_PATH" Payload/
+          zip -r Primuse-unsigned.ipa Payload
+    artifacts:
+      - Primuse-unsigned.ipa
