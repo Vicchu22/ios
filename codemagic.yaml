@@ -15,19 +15,25 @@ workflows:
           xcodebuild \
             -project Primuse.xcodeproj \
             -scheme Primuse \
-            -configuration Release \
+            -configuration Debug \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
+            -jobs 4 \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            SWIFT_OPTIMIZATION_LEVEL=-Onone \
+            SWIFT_COMPILATION_MODE=singlefile \
+            DEBUG_INFORMATION_FORMAT=dwarf \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             AD_HOC_CODE_SIGNING_ALLOWED=YES \
             build
           mkdir -p Payload
-          APP_PATH="build/Build/Products/Release-iphoneos/Primuse.app"
+          APP_PATH="build/Build/Products/Debug-iphoneos/Primuse.app"
           ls -la "$APP_PATH"
           cp -R "$APP_PATH" Payload/
-          zip -r Primuse-unsigned.ipa Payload
+          zip -r -1 Primuse-unsigned.ipa Payload
           ls -lh Primuse-unsigned.ipa
     artifacts:
       - Primuse-unsigned.ipa
