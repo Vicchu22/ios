@@ -6,15 +6,16 @@ workflows:
     scripts:
       - name: Install XcodeGen & Generate Project
         script: |
+          set -e
           brew install xcodegen
           xcodegen generate --spec project.yml
       - name: Build Unsigned iOS App & Package IPA
         script: |
+          set -e
           xcodebuild \
             -project Primuse.xcodeproj \
             -scheme Primuse \
             -configuration Release \
-            -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
@@ -23,8 +24,10 @@ workflows:
             AD_HOC_CODE_SIGNING_ALLOWED=YES \
             build
           mkdir -p Payload
-          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          APP_PATH="build/Build/Products/Release-iphoneos/Primuse.app"
+          ls -la "$APP_PATH"
           cp -R "$APP_PATH" Payload/
           zip -r Primuse-unsigned.ipa Payload
+          ls -lh Primuse-unsigned.ipa
     artifacts:
       - Primuse-unsigned.ipa
