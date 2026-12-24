@@ -6,10 +6,233 @@ workflows:
     environment:
       xcode: latest
     scripts:
-      - name: Install XcodeGen & Generate Project
+      - name: Inject Pre-CoreHaptics Pattern Recorder & Generate Project
         script: |
-          set -e
+          set -euo pipefail
           brew install xcodegen
+
+          # Find the main iOS app Swift source directory (where @main lives)
+          MAIN_SWIFT=$(grep -rl "@main" Primuse 2>/dev/null | head -n 1 || true)
+          if [ -n "$MAIN_SWIFT" ]; then
+            TARGET_DIR=$(dirname "$MAIN_SWIFT")
+          elif [ -d "Primuse" ]; then
+            TARGET_DIR="Primuse"
+          else
+            echo "ERROR: Could not locate Primuse source directory"
+            ls -la
+            exit 1
+          fi
+          echo "Injecting PrimuseHapticRecorder.m into: $TARGET_DIR"
+
+          cat << 'OBJCEOF' > "$TARGET_DIR/PrimuseHapticRecorder.m"
+          #import <Foundation/Foundation.h>
+          #import <CoreHaptics/CoreHaptics.h>
+          #import <UIKit/UIKit.h>
+          #import <QuartzCore/QuartzCore.h>
+          #import <MediaPlayer/MediaPlayer.h>
+          #import <objc/runtime.h>
+
+          static dispatch_queue_t gHapticRecQueue;
+          static NSFileHandle *gHapticRecFile;
+          static double gHapticRecStartTime = 0.0;
+          static NSMutableSet<NSString *> *gSwizzledPlayerClasses;
+          static const void *kPatternAssocKey = &kPatternAssocKey;
+
+          static void HapticRecEnsureFile(void) {
+              if (gHapticRecFile) return;
+              NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+              if (docs.count == 0) return;
+              NSString *dir = [docs.firstObject stringByAppendingPathComponent:@"HapticRecordings"];
+              [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+
+              NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+              fmt.dateFormat = @"yyyyMMdd_HHmmss";
+              NSString *fname = [NSString stringWithFormat:@"primuse_haptics_%@.jsonl", [fmt stringFromDate:[NSDate date]]];
+              NSString *fullPath = [dir stringByAppendingPathComponent:fname];
+              [[NSFileManager defaultManager] createFileAtPath:fullPath contents:nil attributes:nil];
+              gHapticRecFile = [NSFileHandle fileHandleForWritingAtPath:fullPath];
+              gHapticRecStartTime = CACurrentMediaTime();
+          }
+
+          static void HapticRecWriteRecord(NSDictionary *record) {
+              double now = CACurrentMediaTime();
+              NSDictionary *np = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+              NSString *title = [np[MPMediaItemPropertyTitle] isKindOfClass:[NSString class]] ? np[MPMediaItemPropertyTitle] : nil;
+              NSNumber *elapsed = [np[MPNowPlayingInfoPropertyElapsedPlaybackTime] isKindOfClass:[NSNumber class]] ? np[MPNowPlayingInfoPropertyElapsedPlaybackTime] : nil;
+
+              dispatch_async(gHapticRecQueue, ^{
+                  @try {
+                      HapticRecEnsureFile();
+                      if (!gHapticRecFile) return;
+                      NSMutableDictionary *entry = [record mutableCopy];
+                      entry[@"t_ms"] = @(llround((now - gHapticRecStartTime) * 1000.0));
+                      if (title) entry[@"song"] = title;
+                      if (elapsed) entry[@"pos_s"] = elapsed;
+                      NSError *err = nil;
+                      NSData *json = [NSJSONSerialization dataWithJSONObject:entry options:0 error:&err];
+                      if (json && !err) {
+                          [gHapticRecFile writeData:json error:nil];
+                          [gHapticRecFile writeData:[@"\n" dataUsingEncoding:NSUTF8StringEncoding] error:nil];
+                      }
+                  } @catch (NSException *ex) {
+                      (void)ex;
+                  }
+              });
+          }
+
+          static NSDictionary *HapticRecExportPattern(CHHapticPattern *pattern) {
+              if (!pattern) return nil;
+              if ([pattern respondsToSelector:@selector(exportDictionaryAndReturnError:)]) {
+                  NSError *err = nil;
+                  NSDictionary *dict = [pattern exportDictionaryAndReturnError:&err];
+                  if (dict && !err) return dict;
+              }
+              return @{ @"duration": @(pattern.duration) };
+          }
+
+          static void HapticRecSwizzle(Class cls, SEL origSel, SEL swizSel) {
+              if (!cls) return;
+              Method origMethod = class_getInstanceMethod(cls, origSel);
+              Method swizMethod = class_getInstanceMethod(cls, swizSel);
+              if (!origMethod || !swizMethod) return;
+              BOOL added = class_addMethod(cls, origSel, method_getImplementation(swizMethod), method_getTypeEncoding(swizMethod));
+              if (added) {
+                  class_replaceMethod(cls, swizSel, method_getImplementation(origMethod), method_getTypeEncoding(origMethod));
+              } else {
+                  method_exchangeImplementations(origMethod, swizMethod);
+              }
+          }
+
+          static void HapticRecHookPlayerClass(Class playerCls) {
+              if (!playerCls) return;
+              @synchronized (gSwizzledPlayerClasses) {
+                  NSString *clsName = NSStringFromClass(playerCls);
+                  if ([gSwizzledPlayerClasses containsObject:clsName]) return;
+                  [gSwizzledPlayerClasses addObject:clsName];
+
+                  SEL startSel = @selector(startAtTime:error:);
+                  Method startMethod = class_getInstanceMethod(playerCls, startSel);
+                  if (startMethod) {
+                      typedef BOOL (*StartIMP)(id, SEL, NSTimeInterval, NSError * __autoreleasing *);
+                      StartIMP origStart = (StartIMP)method_getImplementation(startMethod);
+                      IMP newStart = imp_implementationWithBlock(^BOOL(id selfObj, NSTimeInterval time, NSError * __autoreleasing *outError) {
+                          NSDictionary *ahap = objc_getAssociatedObject(selfObj, kPatternAssocKey);
+                          NSMutableDictionary *rec = [@{ @"kind": @"start", @"atTime": @(time) } mutableCopy];
+                          if (ahap) rec[@"ahap"] = ahap;
+                          HapticRecWriteRecord(rec);
+                          return origStart(selfObj, startSel, time, outError);
+                      });
+                      method_setImplementation(startMethod, newStart);
+                  }
+
+                  SEL sendSel = @selector(sendParameters:atTime:error:);
+                  Method sendMethod = class_getInstanceMethod(playerCls, sendSel);
+                  if (sendMethod) {
+                      typedef BOOL (*SendIMP)(id, SEL, NSArray *, NSTimeInterval, NSError * __autoreleasing *);
+                      SendIMP origSend = (SendIMP)method_getImplementation(sendMethod);
+                      IMP newSend = imp_implementationWithBlock(^BOOL(id selfObj, NSArray *params, NSTimeInterval time, NSError * __autoreleasing *outError) {
+                          NSMutableArray *list = [NSMutableArray arrayWithCapacity:params.count];
+                          for (CHHapticDynamicParameter *p in params) {
+                              if ([p isKindOfClass:[CHHapticDynamicParameter class]]) {
+                                  [list addObject:@{
+                                      @"id": p.parameterID ?: @"",
+                                      @"value": @(p.value),
+                                      @"relTime": @(p.relativeTime)
+                                  }];
+                              }
+                          }
+                          HapticRecWriteRecord(@{ @"kind": @"params", @"atTime": @(time), @"params": list });
+                          return origSend(selfObj, sendSel, params, time, outError);
+                      });
+                      method_setImplementation(sendMethod, newSend);
+                  }
+
+                  SEL stopSel = @selector(stopAtTime:error:);
+                  Method stopMethod = class_getInstanceMethod(playerCls, stopSel);
+                  if (stopMethod) {
+                      typedef BOOL (*StopIMP)(id, SEL, NSTimeInterval, NSError * __autoreleasing *);
+                      StopIMP origStop = (StopIMP)method_getImplementation(stopMethod);
+                      IMP newStop = imp_implementationWithBlock(^BOOL(id selfObj, NSTimeInterval time, NSError * __autoreleasing *outError) {
+                          HapticRecWriteRecord(@{ @"kind": @"stop", @"atTime": @(time) });
+                          return origStop(selfObj, stopSel, time, outError);
+                      });
+                      method_setImplementation(stopMethod, newStop);
+                  }
+              }
+          }
+
+          @interface CHHapticEngine (PrimuseHapticRecorder)
+          @end
+
+          @implementation CHHapticEngine (PrimuseHapticRecorder)
+
+          - (id<CHHapticPatternPlayer>)prec_createPlayerWithPattern:(CHHapticPattern *)pattern error:(NSError * __autoreleasing *)outError {
+              id<CHHapticPatternPlayer> player = [self prec_createPlayerWithPattern:pattern error:outError];
+              if (player) {
+                  NSDictionary *ahap = HapticRecExportPattern(pattern);
+                  if (ahap) objc_setAssociatedObject(player, kPatternAssocKey, ahap, OBJC_ASSOCIATION_COPY_NONATOMIC);
+                  HapticRecHookPlayerClass([player class]);
+              }
+              return player;
+          }
+
+          - (id<CHHapticAdvancedPatternPlayer>)prec_createAdvancedPlayerWithPattern:(CHHapticPattern *)pattern error:(NSError * __autoreleasing *)outError {
+              id<CHHapticAdvancedPatternPlayer> player = [self prec_createAdvancedPlayerWithPattern:pattern error:outError];
+              if (player) {
+                  NSDictionary *ahap = HapticRecExportPattern(pattern);
+                  if (ahap) objc_setAssociatedObject(player, kPatternAssocKey, ahap, OBJC_ASSOCIATION_COPY_NONATOMIC);
+                  HapticRecHookPlayerClass([player class]);
+              }
+              return player;
+          }
+
+          @end
+
+          @interface UIImpactFeedbackGenerator (PrimuseHapticRecorder)
+          @end
+
+          @implementation UIImpactFeedbackGenerator (PrimuseHapticRecorder)
+
+          - (void)prec_impactOccurred {
+              HapticRecWriteRecord(@{ @"kind": @"impact", @"intensity": @(1.0) });
+              [self prec_impactOccurred];
+          }
+
+          - (void)prec_impactOccurredWithIntensity:(CGFloat)intensity {
+              HapticRecWriteRecord(@{ @"kind": @"impact", @"intensity": @(intensity) });
+              [self prec_impactOccurredWithIntensity:intensity];
+          }
+
+          @end
+
+          @interface PrimuseHapticRecorderLoader : NSObject
+          @end
+
+          @implementation PrimuseHapticRecorderLoader
+
+          + (void)load {
+              static dispatch_once_t onceToken;
+              dispatch_once(&onceToken, ^{
+                  gHapticRecQueue = dispatch_queue_create("com.primuse.haptic.recorder", DISPATCH_QUEUE_SERIAL);
+                  gSwizzledPlayerClasses = [NSMutableSet set];
+                  HapticRecSwizzle([CHHapticEngine class],
+                                   @selector(createPlayerWithPattern:error:),
+                                   @selector(prec_createPlayerWithPattern:error:));
+                  HapticRecSwizzle([CHHapticEngine class],
+                                   @selector(createAdvancedPlayerWithPattern:error:),
+                                   @selector(prec_createAdvancedPlayerWithPattern:error:));
+                  HapticRecSwizzle([UIImpactFeedbackGenerator class],
+                                   @selector(impactOccurred),
+                                   @selector(prec_impactOccurred));
+                  HapticRecSwizzle([UIImpactFeedbackGenerator class],
+                                   @selector(impactOccurredWithIntensity:),
+                                   @selector(prec_impactOccurredWithIntensity:));
+              });
+          }
+
+          @end
+          OBJCEOF
+
           xcodegen generate
       - name: Build Debug iOS App, Ad-Hoc Sign All Entitlements & Package IPA
         script: |
@@ -36,14 +259,11 @@ workflows:
             exit 1
           fi
 
-          # Remove Watch app & extensions (not needed on iDroid)
           rm -rf "$APP_PATH/Watch" "$APP_PATH/PlugIns"
 
-          # Read the main iOS target's exact entitlements path from Xcode build settings
           ENT_REL=$(xcodebuild -project Primuse.xcodeproj -scheme Primuse -configuration Debug -showBuildSettings 2>/dev/null | awk -F ' = ' '!found && /CODE_SIGN_ENTITLEMENTS = / {print $2; found=1}' || true)
           echo "Detected CODE_SIGN_ENTITLEMENTS: ${ENT_REL:-<none>}"
 
-          # Merge all Primuse entitlements + expand Xcode build macros
           APP_PATH="$APP_PATH" ENT_REL="${ENT_REL:-}" python3 - << 'PYEOF'
           import os, plistlib, glob
 
@@ -70,8 +290,6 @@ workflows:
               print("Loading base entitlements from:", candidates[0])
               with open(candidates[0], "rb") as f:
                   ent = plistlib.load(f)
-          else:
-              print("No .entitlements file found in repo; using baseline defaults.")
 
           def expand_macros(val):
               if isinstance(val, str):
@@ -87,8 +305,6 @@ workflows:
               return val
 
           ent = expand_macros(ent)
-
-          # Guarantee essential entitlements required at launch
           ent.setdefault("get-task-allow", True)
           ent["com.apple.developer.siri"] = True
 
@@ -104,7 +320,6 @@ workflows:
               containers.append(default_container)
           ent["com.apple.developer.icloud-container-identifiers"] = containers
 
-          # Remove provisioning-profile-only keys
           for bad_key in ("com.apple.developer.team-identifier", "application-identifier"):
               ent.pop(bad_key, None)
 
@@ -113,7 +328,6 @@ workflows:
           print("Final merged entitlements keys:", sorted(ent.keys()))
           PYEOF
 
-          # Ad-hoc sign embedded frameworks first, then the main app with full entitlements
           if [ -d "$APP_PATH/Frameworks" ]; then
             find "$APP_PATH/Frameworks" -maxdepth 2 \( -name "*.framework" -o -name "*.dylib" \) -print0 | while IFS= read -r -d '' fw; do
               codesign --force --sign - "$fw"
