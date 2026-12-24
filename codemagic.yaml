@@ -15,8 +15,8 @@ workflows:
           echo "=== Primuse Haptic API references ==="
           grep -rnE "CHHaptic|UIImpactFeedback|AudioServicesPlay" Primuse PrimuseKit 2>/dev/null | head -n 40 || true
 
-          # Find the main iOS app Swift source directory (where @main lives)
-          MAIN_SWIFT=$(grep -rl "@main" Primuse 2>/dev/null | head -n 1 || true)
+          # Find the main iOS app Swift source directory (excluding Watch/Widget/Extensions)
+          MAIN_SWIFT=$(grep -rl "@main" Primuse 2>/dev/null | grep -viE "watch|widget|extension|intent|activity|test|mac|tv" | head -n 1 || true)
           if [ -n "$MAIN_SWIFT" ]; then
             TARGET_DIR=$(dirname "$MAIN_SWIFT")
           elif [ -d "Primuse" ]; then
@@ -310,6 +310,7 @@ workflows:
             SWIFT_COMPILATION_MODE=singlefile \
             DEBUG_INFORMATION_FORMAT=dwarf \
             ENABLE_DEBUG_DYLIB=NO \
+            OTHER_LDFLAGS='$(inherited) -ObjC' \
             build
 
           APP_PATH="$CM_BUILD_DIR/build/Build/Products/Debug-iphoneos/Primuse.app"
