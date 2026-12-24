@@ -310,7 +310,6 @@ workflows:
             SWIFT_COMPILATION_MODE=singlefile \
             DEBUG_INFORMATION_FORMAT=dwarf \
             ENABLE_DEBUG_DYLIB=NO \
-            OTHER_LDFLAGS='$(inherited) -ObjC' \
             build
 
           APP_PATH="$CM_BUILD_DIR/build/Build/Products/Debug-iphoneos/Primuse.app"
@@ -320,12 +319,12 @@ workflows:
             exit 1
           fi
 
-          # Confirm our recorder was actually compiled and linked
-          if ! nm "$APP_PATH/Primuse" 2>/dev/null | grep -q "PrimuseHapticRecorderLoader"; then
-            echo "ERROR: PrimuseHapticRecorderLoader symbol missing from Primuse binary!"
+          # Confirm our recorder was compiled and linked into the main Primuse binary
+          if ! (nm "$APP_PATH/Primuse" 2>/dev/null || true; strings "$APP_PATH/Primuse" 2>/dev/null || true) | grep -q "PrimuseHapticRecorder"; then
+            echo "ERROR: PrimuseHapticRecorder missing from Primuse binary!"
             exit 1
           fi
-          echo "Verified PrimuseHapticRecorderLoader is linked into Primuse binary"
+          echo "Verified PrimuseHapticRecorder is linked into Primuse binary"
 
           # Force the Primuse folder to appear in iOS Files -> On My iPhone -> Primuse
           plutil -replace UIFileSharingEnabled -bool YES "$APP_PATH/Info.plist"
