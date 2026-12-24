@@ -1,68 +1,133 @@
 workflows:
   build-unsigned-ipa:
     name: Build Unsigned Primuse IPA
-    instance_type: mac_mini_m2
     max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
     scripts:
       - name: Install XcodeGen & Generate Project
         script: |
           set -e
           brew install xcodegen
-          xcodegen generate --spec project.yml
-      - name: Build & Ad-Hoc Sign Primuse IPA
+          xcodegen generate
+      - name: Build Debug iOS App, Ad-Hoc Sign All Entitlements & Package IPA
         script: |
-          set -e
-          xcodebuild \
-            -project Primuse.xcodeproj \
+          set -euo pipefail
+          xcodebuild -project Primuse.xcodeproj \
             -scheme Primuse \
             -configuration Debug \
             -destination 'generic/platform=iOS' \
-            -derivedDataPath build \
+            -derivedDataPath "$CM_BUILD_DIR/build" \
             -jobs 4 \
-            ARCHS=arm64 \
-            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
             SWIFT_OPTIMIZATION_LEVEL=-Onone \
             SWIFT_COMPILATION_MODE=singlefile \
             DEBUG_INFORMATION_FORMAT=dwarf \
             ENABLE_DEBUG_DYLIB=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            AD_HOC_CODE_SIGNING_ALLOWED=YES \
             build
 
-          APP_PATH="build/Build/Products/Debug-iphoneos/Primuse.app"
-          rm -rf "$APP_PATH/Watch" "$APP_PATH/PlugIns"
-
-          XCENT=$(find build/Build/Intermediates.noindex -name "Primuse.app.xcent" | head -n 1 || true)
-          if [ -n "$XCENT" ] && grep -q "icloud-services" "$XCENT"; then
-            cp "$XCENT" /tmp/primuse.entitlements
-          else
-            cat << 'EOF' > /tmp/primuse.entitlements
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>com.apple.developer.icloud-services</key>
-            <array>
-              <string>CloudKit</string>
-              <string>CloudKit-Anonymous</string>
-            </array>
-            <key>com.apple.developer.icloud-container-identifiers</key>
-            <array>
-              <string>iCloud.com.chenqi.primuse</string>
-            </array>
-          </dict>
-          </plist>
-          EOF
+          APP_PATH="$CM_BUILD_DIR/build/Build/Products/Debug-iphoneos/Primuse.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: Primuse.app not found at $APP_PATH"
+            find "$CM_BUILD_DIR/build/Build/Products" -maxdepth 3
+            exit 1
           fi
 
-          codesign --force --deep --sign - --entitlements /tmp/primuse.entitlements "$APP_PATH"
-          codesign -d --entitlements :- "$APP_PATH"
+          # Remove Watch app & extensions (not needed on iDroid)
+          rm -rf "$APP_PATH/Watch" "$APP_PATH/PlugIns"
 
-          mkdir -p Payload
-          cp -R "$APP_PATH" Payload/
-          zip -r -1 Primuse-unsigned.ipa Payload
-          ls -lh Primuse-unsigned.ipa
+          # Read the main iOS target's exact entitlements path from Xcode build settings
+          ENT_REL=$(xcodebuild -project Primuse.xcodeproj -scheme Primuse -configuration Debug -showBuildSettings 2>/dev/null | awk -F ' = ' '!found && /CODE_SIGN_ENTITLEMENTS = / {print $2; found=1}' || true)
+          echo "Detected CODE_SIGN_ENTITLEMENTS: ${ENT_REL:-<none>}"
+
+          # Merge all Primuse entitlements + expand Xcode build macros
+          APP_PATH="$APP_PATH" ENT_REL="${ENT_REL:-}" python3 - << 'PYEOF'
+          import os, plistlib, glob
+
+          app_path = os.environ["APP_PATH"]
+          ent_rel = os.environ.get("ENT_REL", "").strip()
+
+          with open(os.path.join(app_path, "Info.plist"), "rb") as f:
+              info = plistlib.load(f)
+          bundle_id = info.get("CFBundleIdentifier", "com.chenqi.primuse")
+          print("Bundle ID:", bundle_id)
+
+          ent = {}
+          candidates = []
+          if ent_rel and os.path.isfile(ent_rel):
+              candidates.append(ent_rel)
+          for p in sorted(glob.glob("**/*.entitlements", recursive=True)):
+              low = p.lower()
+              if any(x in low for x in ("watch", "widget", "extension", "share", "intent", "test")):
+                  continue
+              if p not in candidates:
+                  candidates.append(p)
+
+          if candidates:
+              print("Loading base entitlements from:", candidates[0])
+              with open(candidates[0], "rb") as f:
+                  ent = plistlib.load(f)
+          else:
+              print("No .entitlements file found in repo; using baseline defaults.")
+
+          def expand_macros(val):
+              if isinstance(val, str):
+                  val = val.replace("$(PRODUCT_BUNDLE_IDENTIFIER)", bundle_id)
+                  val = val.replace("$(CFBundleIdentifier)", bundle_id)
+                  val = val.replace("$(AppIdentifierPrefix)", "")
+                  val = val.replace("$(TeamIdentifierPrefix)", "")
+                  return val
+              if isinstance(val, list):
+                  return [expand_macros(v) for v in val]
+              if isinstance(val, dict):
+                  return {k: expand_macros(v) for k, v in val.items()}
+              return val
+
+          ent = expand_macros(ent)
+
+          # Guarantee essential entitlements required at launch
+          ent.setdefault("get-task-allow", True)
+          ent["com.apple.developer.siri"] = True
+
+          icloud_services = list(ent.get("com.apple.developer.icloud-services", []))
+          for svc in ("CloudKit", "CloudKit-Anonymous"):
+              if svc not in icloud_services:
+                  icloud_services.append(svc)
+          ent["com.apple.developer.icloud-services"] = icloud_services
+
+          containers = list(ent.get("com.apple.developer.icloud-container-identifiers", []))
+          default_container = f"iCloud.{bundle_id}"
+          if default_container not in containers:
+              containers.append(default_container)
+          ent["com.apple.developer.icloud-container-identifiers"] = containers
+
+          # Remove provisioning-profile-only keys
+          for bad_key in ("com.apple.developer.team-identifier", "application-identifier"):
+              ent.pop(bad_key, None)
+
+          with open("/tmp/primuse.entitlements", "wb") as f:
+              plistlib.dump(ent, f)
+          print("Final merged entitlements keys:", sorted(ent.keys()))
+          PYEOF
+
+          # Ad-hoc sign embedded frameworks first, then the main app with full entitlements
+          if [ -d "$APP_PATH/Frameworks" ]; then
+            find "$APP_PATH/Frameworks" -maxdepth 2 \( -name "*.framework" -o -name "*.dylib" \) -print0 | while IFS= read -r -d '' fw; do
+              codesign --force --sign - "$fw"
+            done
+          fi
+          codesign --force --sign - --entitlements /tmp/primuse.entitlements "$APP_PATH"
+
+          echo "=== Verified Embedded Entitlements ==="
+          codesign -d --entitlements :- "$APP_PATH" 2>&1 || true
+
+          mkdir -p "$CM_BUILD_DIR/Payload"
+          cp -r "$APP_PATH" "$CM_BUILD_DIR/Payload/"
+          cd "$CM_BUILD_DIR"
+          zip -qry Primuse-unsigned.ipa Payload
+          ls -lh "$CM_BUILD_DIR/Primuse-unsigned.ipa"
     artifacts:
       - Primuse-unsigned.ipa
